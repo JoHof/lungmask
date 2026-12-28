@@ -61,6 +61,8 @@ lungmask INPUT OUTPUT
 ```
 If INPUT points to a file, the file will be processed. If INPUT points to a directory, the directory will be searched for DICOM series. The largest volume found (in terms of number of voxels) will be used to compute the lungmask. OUTPUT is the output filename. All ITK formats are supported.
 
+For DICOM scans with gantry tilt, uneven slice spacing or changing orientation, use a `.dcm` output to preserve each frame’s position, orientation and pixel spacing. Other formats use an approximate regular grid and trigger a warning. Missing slices are not interpolated. The default 3D postprocessing treats consecutive slices as neighbors even across gaps.
+
 Choose a model: <br/>
 The U-net(R231) will be used as default. However, you can specify an alternative model such as LTRCLobes...
 

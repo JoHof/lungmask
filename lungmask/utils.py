@@ -9,9 +9,9 @@ import SimpleITK as sitk
 import skimage.measure
 import skimage.morphology
 from scipy import ndimage
-from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from lungmask.geometry import GEOMETRY_TAGS, read_geometry
 from lungmask.logger import logger
 
 DICOM_METADATA_TO_KEEP = (
@@ -130,129 +130,133 @@ def reshape_mask(mask: np.ndarray, tbox: np.ndarray, origsize: tuple) -> np.ndar
     return res
 
 
-def read_dicoms(
-    path, primary=True, original=True, disable_tqdm=False, read_metadata=False
-):
-    allfnames = []
+def _read_dicom_series(
+    path: str | os.PathLike,
+    primary: bool,
+    original: bool,
+    disable_tqdm: bool,
+    read_metadata: bool,
+) -> list[tuple[sitk.Image, list[pyd.FileDataset]]]:
+    """Load DICOM volumes and keep their headers in the same order as the pixels.
 
-    for dir, _, fnames in os.walk(path):
-        [allfnames.append(os.path.join(dir, fname)) for fname in fnames]
+    Args:
+        path: Directory to search recursively.
+        primary: Require PRIMARY images.
+        original: Require ORIGINAL images.
+        disable_tqdm: Hide the progress bar.
+        read_metadata: Copy the first slice's metadata to each volume.
 
-    dcm_header_info = []
-    unique_set = (
-        []
-    )  # need this because too often there are duplicates of dicom files with different names
-    i = 0
-    for fname in tqdm(allfnames, disable=disable_tqdm):
-        filename_ = os.path.splitext(os.path.split(fname)[1])
-        i += 1
-        if filename_[0] != "DICOMDIR":
-            try:
-                dicom_header = pyd.dcmread(
-                    fname, defer_size=100, stop_before_pixels=True, force=True
-                )
-                if dicom_header is not None:
-                    if "ImageType" in dicom_header:
-                        if primary:
-                            is_primary = all(
-                                [x in dicom_header.ImageType for x in ["PRIMARY"]]
-                            )
-                        else:
-                            is_primary = True
+    Returns:
+        Pairs of volumes and their spatially sorted source headers.
+    """
+    files = [
+        os.path.join(root, name)
+        for root, _, names in os.walk(path)
+        for name in names
+        if os.path.splitext(name)[0] != "DICOMDIR"
+    ]
+    tags = ["ImageType", "StudyInstanceUID", "SeriesInstanceUID", *GEOMETRY_TAGS]
+    series: dict[str, list[pyd.FileDataset]] = {}
+    seen = set()
+    for filename in tqdm(files, disable=disable_tqdm):
+        try:
+            header = pyd.dcmread(
+                filename, specific_tags=tags, stop_before_pixels=True, force=True
+            )
+            if "ImageType" not in header or "LOCALIZER" in header.ImageType:
+                continue
+            if primary and "PRIMARY" not in header.ImageType:
+                continue
+            if original and "ORIGINAL" not in header.ImageType:
+                continue
 
-                        if original:
-                            is_original = all(
-                                [x in dicom_header.ImageType for x in ["ORIGINAL"]]
-                            )
-                        else:
-                            is_original = True
+            # Different filenames can refer to the same acquired plane.
+            plane_key = (
+                header.StudyInstanceUID,
+                header.SeriesInstanceUID,
+                tuple(header.ImagePositionPatient),
+                tuple(header.get("ImageOrientationPatient", ())),
+            )
+            if plane_key not in seen:
+                seen.add(plane_key)
+                series.setdefault(header.SeriesInstanceUID, []).append(header)
+        except Exception as exc:
+            logger.warning("Skipping %s: %s", filename, exc)
 
-                        if (
-                            is_primary
-                            and is_original
-                            and "LOCALIZER" not in dicom_header.ImageType
-                        ):
-                            h_info_wo_name = [
-                                dicom_header.StudyInstanceUID,
-                                dicom_header.SeriesInstanceUID,
-                                dicom_header.ImagePositionPatient,
-                            ]
-                            h_info = [
-                                dicom_header.StudyInstanceUID,
-                                dicom_header.SeriesInstanceUID,
-                                fname,
-                                dicom_header.ImagePositionPatient,
-                                getattr(
-                                    dicom_header,
-                                    "ImageOrientationPatient",
-                                    [1, 0, 0, 0, 1, 0],
-                                ),
-                            ]
-                            if h_info_wo_name not in unique_set:
-                                unique_set.append(h_info_wo_name)
-                                dcm_header_info.append(h_info)
-
-            except Exception as e:
-                logger.error("Unexpected error:", e)
-                logger.warning("Doesn't seem to be DICOM, will be skipped: ", fname)
-
-    conc = [x[1] for x in dcm_header_info]
-    sidx = np.argsort(conc)
-    conc = np.asarray(conc)[sidx]
-    dcm_header_info = np.asarray(dcm_header_info, dtype=object)[sidx]
-    vol_unique = np.unique(conc, return_index=1, return_inverse=1)  # unique volumes
-    n_vol = len(vol_unique[1])
-    if n_vol == 1:
-        logger.info("There is " + str(n_vol) + " volume in the study")
-    else:
-        logger.info("There are " + str(n_vol) + " volumes in the study")
-
-    relevant_series = []
-    relevant_volumes = []
-
-    for i in range(len(vol_unique[1])):
-        curr_vol = i
-        info_idxs = np.where(vol_unique[2] == curr_vol)[0]
-        vol_files = dcm_header_info[info_idxs, 2]
-        orientation = np.asarray(dcm_header_info[info_idxs[0], 4], dtype=float)
+    logger.info("Found %d DICOM volume(s)", len(series))
+    volumes = []
+    for uid in sorted(series):
+        headers = series[uid]
+        orientation = headers[0].get("ImageOrientationPatient", [1, 0, 0, 0, 1, 0])
         normal = np.cross(orientation[:3], orientation[3:])
         # Project onto the slice normal: z alone cannot order non-axial scans.
-        positions = np.asarray(list(dcm_header_info[info_idxs, 3]), dtype=float) @ normal
-        slicesort_idx = np.argsort(positions)
-        vol_files = vol_files[slicesort_idx]
-        relevant_series.append(vol_files)
+        headers.sort(key=lambda h: np.dot(h.ImagePositionPatient, normal))
         reader = sitk.ImageSeriesReader()
-        reader.SetFileNames(vol_files)
-
+        reader.SetFileNames([h.filename for h in headers])
         if read_metadata:
             reader.SetMetaDataDictionaryArrayUpdate(True)
             reader.LoadPrivateTagsOn()
 
-        vol = reader.Execute()
-
+        volume = reader.Execute()
         if read_metadata:
             for key in reader.GetMetaDataKeys(0):
-                vol.SetMetaData(key, reader.GetMetaData(0, key))
-
-        relevant_volumes.append(vol)
-
-    return relevant_volumes
+                volume.SetMetaData(key, reader.GetMetaData(0, key))
+        volumes.append((volume, headers))
+    return volumes
 
 
-def load_input_image(path: str, disable_tqdm=False, read_metadata=False) -> sitk.Image:
-    """Loads image, if path points to a file, file will be loaded. If path points to a folder, a DICOM series will be loaded. If multiple series are present, the largest series (higher number of slices) will be loaded.
+def read_dicoms(
+    path: str | os.PathLike,
+    primary: bool = True,
+    original: bool = True,
+    disable_tqdm: bool = False,
+    read_metadata: bool = False,
+    return_files: bool = False,
+) -> list[sitk.Image] | tuple[list[sitk.Image], list[np.ndarray]]:
+    """Read DICOM volumes from a directory.
 
     Args:
-        path (str): File or folder path to be loaded. If a folder, a DICOM series is expected
-        disable_tqdm (bool, optional): Disable tqdm progress bar. Defaults to False.
-        read_metadata (bool, optional): Read the metadata - including DICOM tags - from the input and store in the loaded image
+        path: Directory to search recursively.
+        primary: Require PRIMARY images.
+        original: Require ORIGINAL images.
+        disable_tqdm: Hide the progress bar.
+        read_metadata: Copy the first slice's metadata to each volume.
+        return_files: Also return source filenames in slice order.
 
     Returns:
-        sitk.Image: Loaded image
+        Volumes, optionally paired with one array of filenames per volume.
+    """
+    series = _read_dicom_series(path, primary, original, disable_tqdm, read_metadata)
+    volumes = [volume for volume, _ in series]
+    if return_files:
+        files = [
+            np.asarray([h.filename for h in headers], dtype=object)
+            for _, headers in series
+        ]
+        return volumes, files
+    return volumes
+
+
+def load_input_image(
+    path: str,
+    disable_tqdm: bool = False,
+    read_metadata: bool = False,
+    return_geometry: bool = False,
+) -> sitk.Image | tuple[sitk.Image, list[pyd.Dataset]]:
+    """Load a single image or the DICOM series with the most voxels.
+
+    Args:
+        path: Image file or directory of DICOM series.
+        disable_tqdm: Hide the progress bar.
+        read_metadata: Copy source metadata to the loaded image.
+        return_geometry: Also return per-frame DICOM geometry.
+
+    Returns:
+        The image, optionally paired with geometry in slice order. The geometry
+        list is empty for non-DICOM files.
     """
     if os.path.isfile(path):
         logger.info(f"Read input: {path}")
-
         reader = sitk.ImageFileReader()
         reader.SetFileName(path)
         input_image = reader.Execute()
@@ -261,24 +265,36 @@ def load_input_image(path: str, disable_tqdm=False, read_metadata=False) -> sitk
             for key in reader.GetMetaDataKeys():
                 input_image.SetMetaData(key, reader.GetMetaData(key))
 
+        headers: list[pyd.FileDataset] = []
+        # The SOP Class UID identifies DICOM without a separate file probe.
+        if return_geometry and reader.HasMetaDataKey("0008|0016"):
+            headers.append(
+                pyd.dcmread(
+                    path,
+                    specific_tags=GEOMETRY_TAGS,
+                    stop_before_pixels=True,
+                    force=True,
+                )
+            )
     else:
         logger.info(f"Looking for dicoms in {path}")
-        dicom_vols = read_dicoms(
+        series = _read_dicom_series(
             path,
             original=False,
             primary=False,
             disable_tqdm=disable_tqdm,
             read_metadata=read_metadata,
         )
-        if len(dicom_vols) < 1:
+        if not series:
             sys.exit("No dicoms found!")
-        if len(dicom_vols) > 1:
+        if len(series) > 1:
             logger.warning(
                 "There are more than one volume in the path, will take the largest one"
             )
-        input_image = dicom_vols[
-            np.argmax([np.prod(v.GetSize()) for v in dicom_vols], axis=0)
-        ]
+        input_image, headers = max(series, key=lambda pair: np.prod(pair[0].GetSize()))
+
+    if return_geometry:
+        return input_image, read_geometry(headers, input_image) if headers else []
     return input_image
 
 

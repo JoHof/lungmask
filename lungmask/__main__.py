@@ -6,7 +6,7 @@ from importlib import metadata
 import numpy as np
 import SimpleITK as sitk
 
-from lungmask import LMInferer, utils
+from lungmask import LMInferer, geometry, utils
 from lungmask.logger import logger
 
 
@@ -87,9 +87,20 @@ def main():
 
     logger.info("Load model")
 
-    input_image = utils.load_input_image(
-        args.input, disable_tqdm=args.noprogress, read_metadata=keepmetadata
+    input_image, planes = utils.load_input_image(
+        args.input,
+        disable_tqdm=args.noprogress,
+        read_metadata=keepmetadata,
+        return_geometry=True,
     )
+
+    dicom = args.output.lower().endswith((".dcm", ".dicom"))
+    irregular = bool(planes) and geometry.is_irregular(planes, input_image)
+    if irregular and not dicom:
+        logger.warning(
+            "Irregular DICOM grid. Non-DICOM output approximates slice positions, "
+            "spacing or orientation. Use .dcm to preserve per-slice geometry."
+        )
 
     logger.info("Infer lungmask")
     if args.modelname == "LTRCLobes_R231":
@@ -142,6 +153,8 @@ def main():
 
     logger.info(f"Save result to: {args.output}")
     writer.Execute(result_out)
+    if dicom and planes:
+        geometry.restore_geometry(args.output, planes, keepmetadata, irregular)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pydicom
@@ -72,6 +74,30 @@ def test_read_dicoms(read_metadata, exp_len_metadata):
     )
     assert d[0].GetSize() == (512, 512, 2)
     assert len(d[0].GetMetaDataKeys()) == exp_len_metadata
+
+
+def test_geometry_reuses_series_headers(tmp_path: Path) -> None:
+    """Check that selecting a series and its geometry reads each header once.
+
+    Args:
+        tmp_path: Directory for two series of different sizes.
+    """
+    source = Path(__file__).parent / "testdata" / "0.dcm"
+    ds = pydicom.dcmread(source)
+    for i, z in enumerate([4, 0, 1, 10]):
+        if z == 10:
+            ds.SeriesInstanceUID = pydicom.uid.generate_uid()
+        ds.ImagePositionPatient = [0, 0, z]
+        ds.save_as(tmp_path / f"{i}.dcm")
+
+    with patch.object(pydicom, "dcmread", wraps=pydicom.dcmread) as read:
+        image, planes = load_input_image(str(tmp_path), return_geometry=True)
+
+    assert sorted(Path(call.args[0]) for call in read.call_args_list) == sorted(
+        tmp_path.iterdir()
+    )
+    assert image.GetDepth() == 3
+    assert [plane.ImagePositionPatient[2] for plane in planes] == [0, 1, 4]
 
 
 @pytest.mark.parametrize(
